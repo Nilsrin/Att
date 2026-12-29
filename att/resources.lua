@@ -15,14 +15,6 @@ resources.attendCategories      = {} -- [category] = { event1, ... }
 resources.attendCategoriesOrder = {} -- { category1, ... }
 resources.uncategorizedEvents   = {}
 
-resources.attRoleDefinitions    = {
-    ['tank']    = { 'PLD', 'NIN' },
-    ['support'] = { 'WHM', 'RDM', 'SMN', 'BRD' },
-    ['stunner'] = { 'DRK', 'BLM', 'RDM/DRK' },
-    ['damage']  = { 'DRK', 'WAR', 'DRG', 'RNG', 'MNK', 'SAM', 'THF', 'BST' },
-    ['thf']     = { 'THF' }
-}
-
 -- Helper to normalize zone names (local copy to avoid dependency issues)
 local function norm(s)
     s = (tostring(s or ''):gsub('^%s*(.-)%s*$', '%1')):lower()
@@ -73,14 +65,6 @@ function resources.load(addon_path)
     local seenCategoryEvents = {}
     local seenUncategorized = {}
     
-    -- Track loaded count
-    resources.loadedInfo = {
-        zones = 0,
-        jobs = 0,
-        shortNames = 0,
-        creditEvents = 0
-    }
-    
     local function ensure_category(cat)
         if not resources.attendCategories[cat] then
             resources.attendCategories[cat] = {}
@@ -110,7 +94,6 @@ function resources.load(addon_path)
                         resources.zoneToSearchArea[zone] = area
                     end
                     
-                    resources.loadedInfo.creditEvents = resources.loadedInfo.creditEvents + 1
                     resources.attCreditNames[ev]   = resources.attCreditNames[ev]   or {}
                     resources.attCreditZoneIds[ev] = resources.attCreditZoneIds[ev] or {}
 

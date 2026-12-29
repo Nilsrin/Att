@@ -123,10 +123,9 @@ local state = {
     g_LSMode     = config.defaultLS2 and 'ls2' or 'ls',
     
     isAttendanceWindowOpen = false,
+    attendanceDetailedView = false,
     isAttendLauncherOpen   = false,
-    isDebugWindowOpen      = false,
     isPopoutOpen           = false,
-    isPreferencesWindowOpen = false,
     autoPopout             = config.autoPopout,
     selfAttestEvents       = config.selfAttestEvents,
     defaultLS2             = config.defaultLS2,
@@ -142,11 +141,9 @@ local state = {
     popoutWidth            = config.popoutWidth or 220,
 
     pendingEventName     = nil,
-    pendingFilePath      = nil,
-    pendingLSMessage     = nil,
-    pendingAttend        = nil, -- { eventName, useLS2, selfAttest, fireAt }
-    pendingSeaScan       = nil,
-    pendingGather        = nil, -- { eventName, fireAt }
+    pendingAttend        = nil, -- { eventName, useLS2, selfAttest, saStarted, lastSig, anyFound, fireTimes, nextIndex }
+    pendingSeaScan       = nil, -- { fireTimes, nextIndex, anyAdded }
+    pendingGather        = nil, -- { eventName, fireTimes, nextIndex, lastSig, anyFound, writeMode }
 
     attendUseLS2         = config.defaultLS2,
     attendDelaySec       = 3,
@@ -154,7 +151,6 @@ local state = {
 
     selfAttendanceStart  = nil,
     saTimerDuration      = constants.DEFAULT_SA_DURATION,
-    saReminderIntervals  = {},
     saAnnounced2Min      = false,
     saAnnounced1Min      = false,
     
@@ -166,8 +162,7 @@ local state = {
     
     suggestions          = { evs={}, zone='' },
     lastDetectedZid      = nil,
-    attForceRefreshAt    = nil,
-    skipNextSearch       = false
+    attForceRefreshAt    = nil
 }
 
 --------------------------------------------------------------------------------
@@ -186,13 +181,6 @@ end)
 --------------------------------------------------------------------------------
 local function ls_prefix()
     return (state.g_LSMode == 'ls2') and '/l2 ' or '/l '
-end
-
-local function prep_write_targets(mode, eventName)
-    return attendance.write_file(addon.path, mode, eventName) -- Dry run or path prep?
-    -- Actually attendance.write_file writes it. We might want just the path/msg first?
-    -- Refactored attendance.write_file handles opening and writing.
-    -- We'll just call it when needed.
 end
 
 local function update_suggestions()
@@ -262,6 +250,53 @@ local function get_search_area(eventName)
     return searchArea
 end
 
+local function build_populate_offsets(normalDelay)
+    local delay = tonumber(normalDelay)
+    if delay == nil then delay = 3 end
+    if delay < 0 then delay = 0 end
+
+    local offsets = {}
+    if delay > 0.5 then
+        table.insert(offsets, 0.5)
+    end
+    if delay > 1.5 then
+        table.insert(offsets, 1.5)
+    end
+    table.insert(offsets, delay)
+    return offsets
+end
+
+local function build_populate_times(normalDelay)
+    local now = os.clock()
+    local offsets = build_populate_offsets(normalDelay)
+    local times = {}
+    for _, off in ipairs(offsets) do
+        table.insert(times, now + off)
+    end
+    return times
+end
+
+local function start_sa_mode(eventName, rosterAlreadyBuilt)
+    state.g_SAMode = true
+    state.selfAttendanceStart = os.time()
+    state.saTimerDuration = constants.DEFAULT_SA_DURATION
+    state.saAnnounced2Min = false
+    state.saAnnounced1Min = false
+
+    if not rosterAlreadyBuilt then
+        attendance.build_credit_roster(eventName)
+    end
+
+    local pm = AshitaCore:GetMemoryManager():GetParty()
+    local selfName = pm and pm:GetMemberName(0)
+    attendance.populate_sa_start(eventName, selfName)
+
+    state.isAttendanceWindowOpen = true
+    AshitaCore:GetChatManager():QueueCommand(1,
+        ls_prefix() .. string.format(messages.SA_START, eventName)
+    )
+end
+
 local function queue_attend_launch(eventName)
     local area = get_search_area(eventName)
     
@@ -271,20 +306,40 @@ local function queue_attend_launch(eventName)
     end
 
     attendance.clear()
+    state.selectedMode = 'HNM'
+    state.g_LSMode = state.attendUseLS2 and 'ls2' or 'ls'
+    state.g_SAMode = false
+    state.selfAttendanceStart = nil
+    state.scanNextLetter = nil
+    state.isScanningLetter = false
+    state.isScanningAll = false
+    state.abortScanAll = false
+    state.isRefreshing = false
+    state.pendingSeaScan = nil
+    state.pendingGather = nil
+    state.pendingAttend = nil
     state.pendingEventName = eventName
     state.isAttendanceWindowOpen = true
 
+    if eventName == 'Current Zone' then
+        local zid = memory.get_current_zone_id()
+        local zname = resources.attZoneList[zid] or 'UnknownZone'
+        resources.attCreditNames['Current Zone']   = { zname }
+        resources.attCreditZoneIds['Current Zone'] = { [zid] = true }
+    end
+
     local lsSearch = state.attendUseLS2 and 'linkshell2' or 'linkshell'
     AshitaCore:GetChatManager():QueueCommand(1, string.format('/sea %s %s', area, lsSearch))
-
-    local delay = tonumber(state.attendDelaySec) or 2
-    if delay < 0 then delay = 0 end
 
     state.pendingAttend = {
         eventName  = eventName,
         useLS2     = state.attendUseLS2,
         selfAttest = state.attendSelfAttest or (state.selfAttestEvents[eventName] == true),
-        fireAt     = os.clock() + delay,
+        saStarted  = false,
+        lastSig    = nil,
+        anyFound   = false,
+        fireTimes  = build_populate_times(state.attendDelaySec),
+        nextIndex  = 1,
     }
 end
 
@@ -311,6 +366,9 @@ local function trigger_refresh()
     local lsSearch = (state.g_LSMode == 'ls2' or state.attendUseLS2) and 'linkshell2' or 'linkshell'
     local is_sa = get_sa_flags()
 
+    state.pendingAttend = nil
+    state.pendingGather = nil
+    state.pendingSeaScan = nil
     state.isRefreshing = true
     state.isAttendanceWindowOpen = true
 
@@ -335,13 +393,22 @@ local function trigger_refresh()
             print(string.format('[att] No search area found to refresh for "%s".', tostring(ev or 'Current Zone')))
         end
 
-        -- 4. Wait for search results
+        -- 4 & 5. Populate at 0.5s, 1.5s, and normal delay
         local waitSec = tonumber(state.attendDelaySec) or 2
         if waitSec < 2 then waitSec = 2 end
-        coroutine.sleep(waitSec)
-
-        -- 5. Update attendance from memory
-        attendance.gather_zone(ev, is_sa)
+        local offsets = build_populate_offsets(waitSec)
+        local prevOffset = 0
+        local anyAdded = false
+        for idx, off in ipairs(offsets) do
+            local delta = off - prevOffset
+            if delta > 0 then
+                coroutine.sleep(delta)
+            end
+            prevOffset = off
+            local isFinal = (idx >= #offsets)
+            local added = attendance.gather_zone(ev, is_sa, not isFinal or anyAdded)
+            if added > 0 then anyAdded = true end
+        end
 
         AshitaCore:GetChatManager():QueueCommand(-1, '/releasekeys')
         state.isRefreshing = false
@@ -415,7 +482,7 @@ ashita.events.register('command', 'att_command_cb', function(e)
         print('      - sa: Run in Self-Attendance check-in mode')
         print(' - /att pref : Opens preferences in the Main Menu.')
         print(' - /att scale [value] : Gets or sets the UI scale (0.5 - 3.0).')
-        print(' - /att debug / debugmode : Developer tools.')
+        print(' - /att debugmode : Toggle verbose debug logging.')
         return
     end
 
@@ -468,16 +535,9 @@ ashita.events.register('command', 'att_command_cb', function(e)
         return
     end
 
-    -- /att debug
-    if #args == 2 and args[2]:lower() == 'debug' then
-        state.isDebugWindowOpen = not state.isDebugWindowOpen
-        return
-    end
-
     -- /att debugmode
     if #args == 2 and args[2]:lower() == 'debugmode' then
         state.debugMode = not state.debugMode
-        memory.debug = state.debugMode
         attendance.debug = state.debugMode
         print(chat.header('att') .. 'Debug Mode: ' .. (state.debugMode and 'ON (Verbose)' or 'OFF'))
         return
@@ -520,51 +580,30 @@ ashita.events.register('command', 'att_command_cb', function(e)
         return
     end
 
-    -- /att memdump <addr> [count]
-    if #args >= 3 and args[2]:lower() == 'memdump' then
-        local addr = args[3]
-        local cnt  = tonumber(args[4]) or 64
-        memory.dump_address(addr, cnt)
-        return
-    end
-
-    -- /att api (DEBUG)
-    if #args == 2 and args[2]:lower() == 'api' then
-        local entMgr = AshitaCore:GetMemoryManager():GetEntity()
-        print('[att] Dumping Entity Manager Methods:')
-        -- Try to iterate metatable
-        local meta = getmetatable(entMgr)
-        if meta then
-            for k, v in pairs(meta) do
-                print(' - ' .. tostring(k) .. ' (' .. type(v) .. ')')
-            end
-        else
-            print(' - No metatable found (UserData?)')
-        end
-        return
-    end
-
     -- /att all
     if #args == 2 and args[2]:lower() == 'all' then
         attendance.clear()
         state.selectedMode = 'HNM' 
-        state.g_LSMode = 'ls'
+        state.g_LSMode = state.defaultLS2 and 'ls2' or 'ls'
+        state.g_SAMode = false
+        state.selfAttendanceStart = nil
+        state.pendingAttend = nil
+        state.pendingSeaScan = nil
         state.pendingEventName = 'Global Search'
         
         -- Dynamic resource mapping to support "all" area
         resources.attSearchArea['Global Search'] = 'all'
-        -- Ensure credit works (though we mainly rely on search results, which add_entry accepts if we don't filter strictly?)
-        -- Actually gather_zone filters by zid_in_credit. We need to bypass that or ensure 'all' matches?
-        -- For now, this is just for the SEARCH command. 
-        -- The user said "/sea all linkshell" and the letter button.
-        -- Gathering usually happens via "Rescan" which calls gather_zone. 
-        -- If we want the results of /sea to appear, we rely on the packet handler adding them?
-        -- Existing packet handler ? No, it's SA mode packet handler.
-        -- Wait, standard ATT relies on memory scanning (/sea results populate memory?).
-        -- Yes, Ashita memory manager reads entity list.
-        -- So we need `attendance.gather_zone` to NOT filter by zone if name is 'Global Search'.
         
-        AshitaCore:GetChatManager():QueueCommand(1, '/sea all linkshell')
+        local lsSearch = (state.g_LSMode == 'ls2') and 'linkshell2' or 'linkshell'
+        AshitaCore:GetChatManager():QueueCommand(1, string.format('/sea all %s', lsSearch))
+        state.pendingGather = {
+            eventName = 'Global Search',
+            fireTimes = build_populate_times(state.attendDelaySec),
+            nextIndex = 1,
+            lastSig   = nil,
+            anyFound  = false,
+            writeMode = nil
+        }
         state.isAttendanceWindowOpen = true
         return
     end
@@ -581,6 +620,8 @@ ashita.events.register('command', 'att_command_cb', function(e)
     state.abortScanAll        = false
     state.isRefreshing        = false
     state.pendingSeaScan      = nil
+    state.pendingAttend       = nil
+    state.pendingGather       = nil
     state.isAttendanceWindowOpen = true
 
     local lsMode, writeMode, saFlag = nil, nil, false
@@ -604,11 +645,11 @@ ashita.events.register('command', 'att_command_cb', function(e)
     state.g_LSMode = lsMode
 
     -- Resolve Event
+    local doSearch = (alias ~= '')
     if alias ~= '' then
         state.pendingEventName = resources.attShortNames[alias:lower()] or alias
     else
         state.pendingEventName = 'Current Zone'
-        state.skipNextSearch = true -- Skip /sea scan for pure /att
     end
 
     -- Special handling for Current Zone
@@ -626,23 +667,7 @@ ashita.events.register('command', 'att_command_cb', function(e)
     end
 
     if isSelfAttest then
-        state.g_SAMode = true
-        state.selfAttendanceStart = os.time()
-        state.saTimerDuration = constants.DEFAULT_SA_DURATION
-        state.saAnnounced2Min = false
-        state.saAnnounced1Min = false
-        -- (Ideally load from satimers.txt here, skipping file io for brevity, use defaults)
-        
-        attendance.build_credit_roster(state.pendingEventName)
-        
-        local pm = AshitaCore:GetMemoryManager():GetParty()
-        local selfName = pm and pm:GetMemberName(0)
-        attendance.populate_sa_start(state.pendingEventName, selfName)
-        
-        state.isAttendanceWindowOpen = true
-        AshitaCore:GetChatManager():QueueCommand(1,
-            ls_prefix() .. string.format(messages.SA_START, state.pendingEventName)
-        )
+        start_sa_mode(state.pendingEventName, false)
         return
     end
 
@@ -650,26 +675,22 @@ ashita.events.register('command', 'att_command_cb', function(e)
     -- 1. Determine Search Area
     local area = get_search_area(state.pendingEventName)
     
-    local doSearch = true
-    if state.skipNextSearch then
-        doSearch = false
-        state.skipNextSearch = false
-    end
-    
     if not saFlag and area and area ~= '' and doSearch then
         -- Trigger Search
-        local lsSearch = state.attendUseLS2 and 'linkshell2' or 'linkshell'
+        local lsSearch = (state.g_LSMode == 'ls2') and 'linkshell2' or 'linkshell'
         
         -- Queue /sea command
         AshitaCore:GetChatManager():QueueCommand(1, string.format('/sea %s %s', area, lsSearch))
         print(string.format('[att] Scanning %s (Waiting for results)...', area))
         
-        -- Set Pending State
-        local delay = tonumber(state.attendDelaySec) or 2
+        -- Set Pending State (populate at 0.5s, 1.5s, then normal delay)
         state.pendingGather = {
             eventName = state.pendingEventName,
-            fireAt    = os.clock() + delay,
-            writeMode = writeMode  -- If set, will write file after gather
+            fireTimes = build_populate_times(state.attendDelaySec),
+            nextIndex = 1,
+            lastSig   = nil,
+            anyFound  = false,
+            writeMode = writeMode  -- If set, will write file after final gather
         }
         
         -- Open window immediately so user sees results window pop up first
@@ -678,12 +699,7 @@ ashita.events.register('command', 'att_command_cb', function(e)
     else
         -- Fallback OR Skipped Search: Immediate Gather
         local is_sa = get_sa_flags()
-        if lsMode then
-            attendance.gather_zone(state.pendingEventName, is_sa)
-        else
-            -- attendance.gather_alliance(state.pendingEventName) -- Removed
-            attendance.gather_zone(state.pendingEventName, is_sa)
-        end
+        attendance.gather_zone(state.pendingEventName, is_sa)
         
         if writeMode then
             state.selectedMode = writeMode
@@ -798,48 +814,88 @@ ashita.events.register('d3d_present', 'att_present_cb', function()
         io.MouseDrawCursor = false
     end
 
-    -- Pending Attend Launch
-    if state.pendingAttend and os.clock() >= state.pendingAttend.fireAt then
-        local lsFlag = state.pendingAttend.useLS2 and 'ls2' or 'ls'
-        local cmd = string.format('/att %s "%s"', lsFlag, state.pendingAttend.eventName)
-        if state.pendingAttend.selfAttest then
-             cmd = string.format('/att %s sa "%s"', lsFlag, state.pendingAttend.eventName)
-        end
-        state.skipNextSearch = true
-        AshitaCore:GetChatManager():QueueCommand(1, cmd)
-        state.attForceRefreshAt = os.clock() + 0.05
-        state.pendingAttend = nil
-    end
+    -- Pending Attend Launch (attempts at 0.5s, 1.5s, then normal delay)
+    if state.pendingAttend then
+        local pa = state.pendingAttend
+        local nextFire = pa.fireTimes and pa.fireTimes[pa.nextIndex]
+        if nextFire and os.clock() >= nextFire then
+            local isFinal = (pa.nextIndex >= #pa.fireTimes)
+            if pa.selfAttest then
+                if not pa.saStarted then
+                    local count = attendance.build_credit_roster(pa.eventName, not isFinal)
+                    if count > 0 or isFinal then
+                        if count > 0 and not isFinal then
+                            print(string.format('[att] credit roster: %d eligible', count))
+                        end
+                        start_sa_mode(pa.eventName, true)
+                        pa.saStarted = true
+                        pa.anyFound = (count > 0)
+                        state.attForceRefreshAt = os.clock() + 0.05
+                    end
+                else
+                    attendance.merge_sa_zone(pa.eventName, true)
+                end
+            else
+                local count, newSig = attendance.refresh_zone_snapshot(pa.eventName, false, pa.lastSig, not isFinal or pa.anyFound)
+                pa.lastSig = newSig
+                if count > 0 then pa.anyFound = true end
+                if pa.nextIndex == 1 or isFinal then
+                    state.attForceRefreshAt = os.clock() + 0.05
+                end
+            end
 
-    -- Pending Sea Scan
-    if state.pendingSeaScan and os.clock() >= state.pendingSeaScan.fireAt then
-        local is_sa = get_sa_flags()
-        attendance.gather_zone(state.pendingEventName, is_sa)
-        state.pendingSeaScan = nil
-    end
-    -- Pending Gather (Normal /att flow)
-    if state.pendingGather and os.clock() >= state.pendingGather.fireAt then
-        local ev = state.pendingGather.eventName
-        -- Clear old data? Yes, usually refreshing.
-        attendance.clear()
-        
-        -- Gather
-        -- Gather
-        -- attendance.gather_alliance(ev) -- Removed
-        local is_sa = get_sa_flags()
-        attendance.gather_zone(ev, is_sa)     -- Then scan zone/search results
-        
-        -- Handle Write if requested
-        if state.pendingGather.writeMode then
-            state.selectedMode = state.pendingGather.writeMode
-            local count, msg = attendance.write_file(addon.path, state.pendingGather.writeMode, ev)
-            if count and msg then
-                AshitaCore:GetChatManager():QueueCommand(1, ls_prefix() .. msg)
+            pa.nextIndex = pa.nextIndex + 1
+            if pa.nextIndex > #pa.fireTimes then
+                state.pendingAttend = nil
             end
         end
-        
-        state.isAttendanceWindowOpen = true
-        state.pendingGather = nil
+    end
+
+    -- Pending Sea Scan (attempts at 0.5s, 1.5s, then normal delay)
+    if state.pendingSeaScan then
+        local ps = state.pendingSeaScan
+        local nextFire = ps.fireTimes and ps.fireTimes[ps.nextIndex]
+        if nextFire and os.clock() >= nextFire then
+            local isFinal = (ps.nextIndex >= #ps.fireTimes)
+            local is_sa = get_sa_flags()
+            local added = attendance.gather_zone(state.pendingEventName, is_sa, not isFinal or ps.anyAdded)
+            if added > 0 then ps.anyAdded = true end
+
+            ps.nextIndex = ps.nextIndex + 1
+            if ps.nextIndex > #ps.fireTimes then
+                state.pendingSeaScan = nil
+            end
+        end
+    end
+
+    -- Pending Gather (Normal /att flow: attempts at 0.5s, 1.5s, then normal delay)
+    if state.pendingGather then
+        local pg = state.pendingGather
+        local nextFire = pg.fireTimes and pg.fireTimes[pg.nextIndex]
+        if nextFire and os.clock() >= nextFire then
+            local isFinal = (pg.nextIndex >= #pg.fireTimes)
+            local ev = pg.eventName
+            local is_sa = get_sa_flags()
+            local count, newSig = attendance.refresh_zone_snapshot(ev, is_sa, pg.lastSig, not isFinal or pg.anyFound)
+            pg.lastSig = newSig
+            if count > 0 then pg.anyFound = true end
+
+            state.isAttendanceWindowOpen = true
+
+            if isFinal then
+                -- Handle Write if requested (only after final gather)
+                if pg.writeMode then
+                    state.selectedMode = pg.writeMode
+                    local writeCount, msg = attendance.write_file(addon.path, pg.writeMode, ev)
+                    if writeCount and msg then
+                        AshitaCore:GetChatManager():QueueCommand(1, ls_prefix() .. msg)
+                    end
+                end
+                state.pendingGather = nil
+            else
+                pg.nextIndex = pg.nextIndex + 1
+            end
+        end
     end
 
     -- Auto Refresh Suggestions
@@ -943,6 +999,8 @@ ashita.events.register('d3d_present', 'att_present_cb', function()
 
              local area = get_search_area(state.pendingEventName)
              if area and area ~= '' then
+                 state.pendingAttend = nil
+                 state.pendingGather = nil
                  state.isScanningLetter = true
                  local lsSearch = (state.g_LSMode == 'ls2') and 'linkshell2' or 'linkshell'
 
@@ -959,7 +1017,11 @@ ashita.events.register('d3d_present', 'att_present_cb', function()
                      coroutine.sleep(1.0)
 
                      AshitaCore:GetChatManager():QueueCommand(1, string.format('/sea %s %s %s', area, lsSearch, letter))
-                     state.pendingSeaScan = { fireAt = os.clock() + (state.attendDelaySec or 2) }
+                     state.pendingSeaScan = {
+                         fireTimes = build_populate_times(state.attendDelaySec),
+                         nextIndex = 1,
+                         anyAdded  = false,
+                     }
                      state.isScanningLetter = false
                  end)
              end
@@ -973,6 +1035,9 @@ ashita.events.register('d3d_present', 'att_present_cb', function()
                  return
              end
 
+             state.pendingAttend = nil
+             state.pendingGather = nil
+             state.pendingSeaScan = nil
              state.isScanningAll = true
              state.abortScanAll = false
              local lsSearch = (state.g_LSMode == 'ls2') and 'linkshell2' or 'linkshell'
@@ -1008,14 +1073,24 @@ ashita.events.register('d3d_present', 'att_present_cb', function()
                      -- 3. Run the search
                      AshitaCore:GetChatManager():QueueCommand(1, string.format('/sea %s %s %s', area, lsSearch, current))
 
-                     -- 4. Wait for search results
+                     -- 4 & 5. Populate at 0.5s, 1.5s, and normal delay
                      local waitSec = tonumber(state.attendDelaySec) or 2
                      if waitSec < 2 then waitSec = 2 end
-                     coroutine.sleep(waitSec)
+                     local offsets = build_populate_offsets(waitSec)
+                     local prevOffset = 0
+                     local anyAdded = false
+                     for idx, off in ipairs(offsets) do
+                         local delta = off - prevOffset
+                         if delta > 0 then
+                             coroutine.sleep(delta)
+                         end
+                         if state.abortScanAll then break end
+                         prevOffset = off
+                         local isFinal = (idx >= #offsets)
+                         local added = attendance.gather_zone(state.pendingEventName, is_sa, not isFinal or anyAdded)
+                         if added > 0 then anyAdded = true end
+                     end
                      if state.abortScanAll then break end
-
-                     -- 5. Gather search results from memory
-                     attendance.gather_zone(state.pendingEventName, is_sa)
 
                      -- 6. Advance to next letter; stop once wrapped back to A
                      local nextLetter = helpers.get_next_letter(current)
@@ -1088,29 +1163,6 @@ ashita.events.register('d3d_present', 'att_present_cb', function()
     
     if state.isPopoutOpen then
         state.isPopoutOpen = ui.draw_popout(state.isPopoutOpen, state, callbacks)
-    end
-    
-    if state.isPreferencesWindowOpen and not state.isAttendLauncherOpen then
-        state.isPreferencesWindowOpen = ui.draw_preferences_window(state.isPreferencesWindowOpen, state, callbacks)
-    end
-    
-    -- Debug window call removed
-
-end)
-
-
-ashita.events.register('command', 'att_global_tools', function(e)
-    local args = e.command:args()
-    if #args > 0 and args[1]:lower() == '/findoffset' then
-        e.blocked = true
-        memory.deep_scan_for_entity_list()
-        return
-    end
-
-    if #args > 0 and args[1]:lower() == '/apidump' then
-        e.blocked = true
-        memory.dump_api_methods()
-        return
     end
 end)
 

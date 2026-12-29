@@ -31,7 +31,6 @@ imgui.BeginChild = function(id, size, border, flags)
     end
 end
 
-local ffi = require('ffi')
 local helpers = require('helpers')
 local resources = require('resources')
 
@@ -43,27 +42,19 @@ local ImGuiWindowFlags_NoCollapse   = ImGuiWindowFlags_NoCollapse or 32
 --------------------------------------------------------------------------------
 local colors = {
     gold            = { 0.95, 0.78, 0.35, 1.00 },
-    goldHover       = { 1.00, 0.85, 0.45, 1.00 },
     goldDim         = { 0.65, 0.52, 0.22, 1.00 },
     cyan            = { 0.38, 0.75, 0.98, 1.00 },
-    cyanDim         = { 0.22, 0.48, 0.65, 1.00 },
     greenActive     = { 0.28, 0.85, 0.45, 1.00 },
-    greenDim        = { 0.18, 0.55, 0.30, 1.00 },
     amber           = { 1.00, 0.75, 0.35, 1.00 },
-    danger          = { 0.95, 0.45, 0.45, 1.00 },
-    header          = { 1.00, 0.75, 0.55, 1.00 },
     subHeader       = { 0.60, 0.82, 1.00, 1.00 },
     textNormal      = { 0.90, 0.92, 0.96, 1.00 },
     textMuted       = { 0.58, 0.62, 0.70, 1.00 },
-    textDim         = { 0.42, 0.46, 0.54, 1.00 },
 
     -- Backgrounds & Borders
     bgDark          = { 0.08, 0.09, 0.11, 0.96 },
     bgCard          = { 0.12, 0.14, 0.17, 0.90 },
-    bgCardHover     = { 0.15, 0.17, 0.22, 0.95 },
     bgBanner        = { 0.10, 0.14, 0.20, 0.92 },
     borderDark      = { 0.22, 0.25, 0.32, 0.80 },
-    borderHighlight = { 0.35, 0.42, 0.55, 0.90 },
     titleBg         = { 0.10, 0.12, 0.16, 0.95 },
     titleBgActive   = { 0.16, 0.20, 0.28, 0.98 },
 }
@@ -325,18 +316,292 @@ local manualAddBuffer = { '' }
 local manualAddMessage = nil
 local manualAddMessageTime = 0
 
+local function get_avail_width(fallback)
+    if type(imgui.GetContentRegionAvail) == 'function' then
+        local ok, res = pcall(imgui.GetContentRegionAvail)
+        if ok then
+            if type(res) == 'table' and type(res[1]) == 'number' and res[1] > 0 then
+                return res[1]
+            elseif type(res) == 'number' and res > 0 then
+                return res
+            end
+        end
+    end
+    if type(imgui.GetWindowWidth) == 'function' then
+        local ok, w = pcall(imgui.GetWindowWidth)
+        if ok and type(w) == 'number' and w > 0 then
+            return w - 16
+        end
+    end
+    return fallback
+end
+
+local function format_player_tooltip(r)
+    local parts = { string.format('(%s/%s)', r.jobsMain or '?', r.jobsSub or '?') }
+    if r.zone and r.zone ~= '' then
+        table.insert(parts, string.format('[%s]', r.zone))
+    end
+    if r.time and r.time ~= '' then
+        table.insert(parts, string.format('@ %s', r.time))
+    end
+    return table.concat(parts, ' ')
+end
+
 --------------------------------------------------------------------------------
--- 1. ATTENDANCE RESULTS WINDOW
+-- 1. ATTENDANCE RESULTS WINDOW (MINIMAL DEFAULT + DETAILED VIEW)
 --------------------------------------------------------------------------------
+local function draw_attendance_minimal(is_open, att_module, state, callbacks)
+    local scale = state.uiScale or 1.0
+    imgui.SetNextWindowSize({ math.floor(440 * scale), math.floor(340 * scale) }, ImGuiCond_FirstUseEver)
+
+    local evTitle = (state.pendingEventName and state.pendingEventName ~= '') and state.pendingEventName or 'Attendance Results'
+
+    push_window_style(scale)
+    local pushedTitleAlign = false
+    if ImGuiStyleVar_WindowTitleAlign ~= nil then
+        imgui.PushStyleVar(ImGuiStyleVar_WindowTitleAlign, { 0.5, 0.5 })
+        pushedTitleAlign = true
+    end
+
+    local openPtr = { is_open }
+    local isOpen = imgui.Begin(string.format('%s###AttendanceResultsMinimal', evTitle), openPtr, 0)
+    if isOpen then
+        local pushedFont = push_font_scale(scale)
+
+        local isScanning = (state.isScanningAll == true) or (state.isScanningLetter == true) or (state.pendingSeaScan ~= nil) or (state.pendingGather ~= nil) or (state.pendingAttend ~= nil) or (state.isRefreshing == true)
+        local hasSAMode = (state.g_SAMode and state.selfAttendanceStart ~= nil)
+
+        -- Compact Status Row (only shown when SA timer or scan is active)
+        if hasSAMode or isScanning then
+            local shownFirst = false
+            if hasSAMode then
+                local elapsed = os.time() - state.selfAttendanceStart
+                local remaining = math.max(0, (state.saTimerDuration or 300) - elapsed)
+                local mins = math.floor(remaining / 60)
+                local secs = remaining % 60
+                imgui.TextColored(colors.amber, string.format('● SA %02d:%02d', mins, secs))
+                shownFirst = true
+            end
+
+            if isScanning then
+                if shownFirst then imgui.SameLine(0, math.floor(8 * scale)) end
+                imgui.TextColored(colors.cyan, state.isRefreshing and '↻ Refreshing...' or '⚡ Scanning...')
+                if state.isScanningAll then
+                    imgui.SameLine(0, math.floor(6 * scale))
+                    if SmallButtonStyled('■ Stop##min_stop_scan', 'danger') then
+                        if callbacks.on_stop_scan then callbacks.on_stop_scan() end
+                    end
+                end
+            end
+            imgui.Spacing()
+        end
+
+        -- Counters
+        local present_count = 0
+        local pending_count = 0
+        local unlisted_count = 0
+        for _, r in ipairs(att_module.data) do
+            if helpers.is_pending(r.name) then
+                pending_count = pending_count + 1
+            elseif helpers.is_unlisted(r.name) then
+                unlisted_count = unlisted_count + 1
+            else
+                present_count = present_count + 1
+            end
+        end
+        local checkin_count = pending_count + unlisted_count
+
+        -- Two-Column Layout: Confirmed (Left) | Check-Ins (Right)
+        local availW = get_avail_width(math.floor(420 * scale))
+        local colGap = math.floor(6 * scale)
+        local leftW  = math.max(math.floor(140 * scale), math.floor((availW - colGap) * 0.5))
+        local listH  = math.floor(-36 * scale)
+
+        -- LEFT COLUMN: Confirmed
+        imgui.PushStyleColor(ImGuiCol_ChildBg, colors.bgCard)
+        imgui.PushStyleColor(ImGuiCol_Border, colors.borderDark)
+        imgui.BeginChild('att_min_confirmed', { leftW, listH }, true)
+
+        imgui.TextColored(colors.greenActive, string.format('● Confirmed (%d)', present_count))
+        imgui.Separator()
+
+        if present_count == 0 then
+            if isScanning then
+                imgui.TextColored(colors.cyan, 'Scanning...')
+            else
+                imgui.TextDisabled('None')
+            end
+        else
+            local i = 1
+            while i <= #att_module.data do
+                local r = att_module.data[i]
+                if not helpers.is_unconfirmed(r.name) then
+                    if SmallButtonStyled('×##min_p_' .. i, 'danger') then
+                        table.remove(att_module.data, i)
+                    else
+                        imgui.SameLine(0, math.floor(6 * scale))
+                        imgui.TextColored(colors.greenActive, r.name)
+                        if imgui.IsItemHovered() then
+                            imgui.SetTooltip(format_player_tooltip(r))
+                        end
+                        i = i + 1
+                    end
+                else
+                    i = i + 1
+                end
+            end
+        end
+
+        imgui.EndChild()
+        imgui.PopStyleColor(2)
+
+        imgui.SameLine(0, colGap)
+
+        -- RIGHT COLUMN: Check-Ins (Unlisted Requests + Pending)
+        imgui.PushStyleColor(ImGuiCol_ChildBg, colors.bgCard)
+        imgui.PushStyleColor(ImGuiCol_Border, colors.borderDark)
+        imgui.BeginChild('att_min_checkins', { 0, listH }, true)
+
+        imgui.TextColored(colors.amber, string.format('● Check-Ins (%d)', checkin_count))
+        if pending_count > 0 and unlisted_count == 0 then
+            imgui.SameLine(0, math.floor(6 * scale))
+            if SmallButtonStyled('✓ All##min_all_pend_hdr', 'success') then
+                att_module.confirm_all_pending()
+            end
+        end
+        imgui.Separator()
+
+        if checkin_count == 0 then
+            if isScanning then
+                imgui.TextColored(colors.cyan, 'Scanning...')
+            else
+                imgui.TextDisabled('None')
+            end
+        else
+            -- Unlisted check-in requests first (active !here / !addme)
+            if unlisted_count > 0 then
+                imgui.TextColored(colors.cyan, string.format('Requests (%d)', unlisted_count))
+                imgui.SameLine(0, math.floor(6 * scale))
+                if SmallButtonStyled('✓ All##min_all_unlisted', 'info') then
+                    att_module.approve_all_unlisted()
+                end
+
+                local i = 1
+                while i <= #att_module.data do
+                    local r = att_module.data[i]
+                    if helpers.is_unlisted(r.name) then
+                        if SmallButtonStyled('✓##min_u_ok_' .. i, 'info') then
+                            att_module.confirm_entry(i)
+                        else
+                            imgui.SameLine(0, math.floor(3 * scale))
+                            if SmallButtonStyled('×##min_u_rm_' .. i, 'danger') then
+                                table.remove(att_module.data, i)
+                            else
+                                imgui.SameLine(0, math.floor(6 * scale))
+                                imgui.TextColored(colors.cyan, helpers.strip_prefix(r.name))
+                                if imgui.IsItemHovered() then
+                                    imgui.SetTooltip(format_player_tooltip(r))
+                                end
+                                i = i + 1
+                            end
+                        end
+                    else
+                        i = i + 1
+                    end
+                end
+
+                if pending_count > 0 then
+                    imgui.Spacing()
+                end
+            end
+
+            -- Pending zone check-ins
+            if pending_count > 0 then
+                if unlisted_count > 0 then
+                    imgui.TextColored(colors.amber, string.format('Pending (%d)', pending_count))
+                    imgui.SameLine(0, math.floor(6 * scale))
+                    if SmallButtonStyled('✓ All##min_all_pend', 'success') then
+                        att_module.confirm_all_pending()
+                    end
+                end
+
+                local i = 1
+                while i <= #att_module.data do
+                    local r = att_module.data[i]
+                    if helpers.is_pending(r.name) then
+                        if SmallButtonStyled('✓##min_c_ok_' .. i, 'success') then
+                            att_module.confirm_entry(i)
+                        else
+                            imgui.SameLine(0, math.floor(3 * scale))
+                            if SmallButtonStyled('×##min_c_rm_' .. i, 'danger') then
+                                table.remove(att_module.data, i)
+                            else
+                                imgui.SameLine(0, math.floor(6 * scale))
+                                imgui.TextColored(colors.amber, helpers.strip_prefix(r.name))
+                                if imgui.IsItemHovered() then
+                                    imgui.SetTooltip(format_player_tooltip(r))
+                                end
+                                i = i + 1
+                            end
+                        end
+                    else
+                        i = i + 1
+                    end
+                end
+            end
+        end
+
+        imgui.EndChild()
+        imgui.PopStyleColor(2)
+
+        -- Compact Bottom Bar (Centered)
+        imgui.Spacing()
+        local btnW = math.floor(78 * scale)
+        local btnH = math.floor(24 * scale)
+        local btnGap = math.floor(8 * scale)
+        local totalBtnsW = (btnW * 3) + (btnGap * 2)
+        local btnAvailW = get_avail_width(math.floor(420 * scale))
+        if btnAvailW > totalBtnsW and type(imgui.GetCursorPosX) == 'function' and type(imgui.SetCursorPosX) == 'function' then
+            local curX = imgui.GetCursorPosX()
+            imgui.SetCursorPosX(curX + math.floor((btnAvailW - totalBtnsW) * 0.5))
+        end
+
+        if ButtonStyled('Write##min_write', 'success', { btnW, btnH }) then
+            if callbacks.on_write then callbacks.on_write(false) end
+        end
+        imgui.SameLine(0, btnGap)
+        if ButtonStyled('Close##min_close', 'muted', { btnW, btnH }) then
+            openPtr[1] = false
+        end
+        imgui.SameLine(0, btnGap)
+        if ButtonStyled('Details##btn_detailed_view', 'info', { btnW, btnH }) then
+            state.attendanceDetailedView = true
+        end
+
+        pop_font_scale(pushedFont)
+    end
+    imgui.End()
+    if pushedTitleAlign then
+        imgui.PopStyleVar(1)
+    end
+    pop_window_style()
+
+    return openPtr[1]
+end
+
 function ui.draw_attendance_window(is_open, att_module, state, callbacks)
     if not is_open then return false end
+
+    if not state.attendanceDetailedView then
+        return draw_attendance_minimal(is_open, att_module, state, callbacks)
+    end
 
     local scale = state.uiScale or 1.0
     imgui.SetNextWindowSize({ math.floor(1050 * scale), math.floor(620 * scale) }, ImGuiCond_FirstUseEver)
 
     push_window_style(scale)
     local openPtr = { is_open }
-    local isOpen = imgui.Begin('Attendance Results###AttendanceResults', openPtr, ImGuiWindowFlags_NoCollapse)
+    local isOpen = imgui.Begin('Attendance Results###AttendanceResults', openPtr, 0)
     if isOpen then
         local pushedFont = push_font_scale(scale)
 
@@ -394,7 +659,7 @@ function ui.draw_attendance_window(is_open, att_module, state, callbacks)
         end
 
         -- Active Scanning Banner (Immediate Feedback Indicator)
-        local isScanning = (state.isScanningAll == true) or (state.isScanningLetter == true) or (state.pendingGather ~= nil) or (state.isRefreshing == true)
+        local isScanning = (state.isScanningAll == true) or (state.isScanningLetter == true) or (state.pendingSeaScan ~= nil) or (state.pendingGather ~= nil) or (state.pendingAttend ~= nil) or (state.isRefreshing == true)
         if isScanning then
             imgui.Spacing()
             imgui.PushStyleColor(ImGuiCol_ChildBg, colors.bgBanner)
@@ -414,12 +679,14 @@ function ui.draw_attendance_window(is_open, att_module, state, callbacks)
                 if ButtonStyled('■ Stop Scan##btn_stop_scan_banner', 'danger', { 0, math.floor(22 * scale) }) then
                     if callbacks.on_stop_scan then callbacks.on_stop_scan() end
                 end
-            elseif state.isScanningLetter then
+            elseif state.isScanningLetter or state.pendingSeaScan then
                 imgui.TextColored(colors.cyan, '⚡ Scanning Letter In Progress:')
                 imgui.SameLine(0, math.floor(8 * scale))
                 imgui.TextColored(colors.textNormal, string.format('Searching members for [ %s ]... Gathering results', state.scanNextLetter or 'A'))
-            elseif state.pendingGather then
-                local target = state.pendingGather.eventName or state.pendingEventName or 'Linkshell'
+            elseif state.pendingGather or state.pendingAttend then
+                local target = (state.pendingGather and state.pendingGather.eventName)
+                            or (state.pendingAttend and state.pendingAttend.eventName)
+                            or state.pendingEventName or 'Linkshell'
                 imgui.TextColored(colors.cyan, '⚡ Active Scan in Progress:')
                 imgui.SameLine(0, math.floor(8 * scale))
                 imgui.TextColored(colors.textNormal, string.format('Searching members for [ %s ]... Results will populate momentarily', target))
@@ -728,6 +995,10 @@ function ui.draw_attendance_window(is_open, att_module, state, callbacks)
         if ButtonStyled('Cancel##att_cancel', 'muted', { 0, math.floor(28 * scale) }) then
             openPtr[1] = false
         end
+        imgui.SameLine(0, math.floor(8 * scale))
+        if ButtonStyled('Minimal View##btn_minimal_view', 'info', { 0, math.floor(28 * scale) }) then
+            state.attendanceDetailedView = false
+        end
 
         pop_font_scale(pushedFont)
     end
@@ -754,7 +1025,7 @@ function ui.draw_launcher(is_open, state, callbacks)
 
     push_window_style(scale)
     local openPtr = { is_open }
-    local isOpen = imgui.Begin('ATT - Main Menu###att_main_menu', openPtr, ImGuiWindowFlags_NoCollapse)
+    local isOpen = imgui.Begin('ATT - Main Menu###att_main_menu', openPtr, 0)
     if isOpen then
         local pushedFont = push_font_scale(scale)
 
@@ -1249,14 +1520,7 @@ function ui.draw_launcher(is_open, state, callbacks)
 end
 
 --------------------------------------------------------------------------------
--- 3. PREFERENCES WINDOW (ALIAS)
---------------------------------------------------------------------------------
-function ui.draw_preferences_window(is_open, state, callbacks)
-    return ui.draw_launcher(is_open, state, callbacks)
-end
-
---------------------------------------------------------------------------------
--- 4. FLOATING QUICK ATTENDANCE POPOUT (ZONE MONSTERS)
+-- 3. FLOATING QUICK ATTENDANCE POPOUT (ZONE MONSTERS)
 --------------------------------------------------------------------------------
 function ui.draw_popout(is_open, state, callbacks)
     if not is_open then return false end
@@ -1286,6 +1550,7 @@ function ui.draw_popout(is_open, state, callbacks)
     -- Window Flags
     local winFlags = ImGuiWindowFlags_AlwaysAutoResize or 64
     winFlags = bit.bor(winFlags, ImGuiWindowFlags_NoScrollbar or 8)
+    winFlags = bit.bor(winFlags, ImGuiWindowFlags_NoCollapse)
     if state.popoutHideTitle then
         winFlags = bit.bor(winFlags, ImGuiWindowFlags_NoTitleBar or 1)
     end
@@ -1334,7 +1599,6 @@ function ui.draw_popout(is_open, state, callbacks)
 
         if evs and #evs > 0 then
             for idx, ev in ipairs(evs) do
-                local isSA = state.selfAttestEvents[ev] == true or ev:find('%[SA%]')
                 local label = ev
                 if not label:find('%[SA%]') and state.selfAttestEvents[ev] == true then
                     label = label .. '  [SA]'

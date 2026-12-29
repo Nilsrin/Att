@@ -51,21 +51,6 @@ function helpers.is_plausible_name(s)
        and (not s:find('[%z\001-\008\011\012\014-\031]'))
 end
 
-function helpers.sanitize_name(raw)
-    if not raw then return '' end
-    raw = raw:gsub('%z+$', ''):gsub('[\r\n]+', '')
-    return helpers.trim(raw)
-end
-
-function helpers.parse_time_string(timeStr)
-    if not timeStr then return 0 end
-    local m, s = timeStr:match('^(%d+):(%d+)$')
-    if m and s then return tonumber(m) * 60 + tonumber(s) end
-    local mins = tonumber(timeStr)
-    if mins then return mins * 60 end
-    return 0
-end
-
 function helpers.clamp_0_99(n)
     n = tonumber(n) or 0
     if n < 0  then return 0 end

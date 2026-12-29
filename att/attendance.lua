@@ -4,7 +4,6 @@ local attendance = {}
 local resources = require('resources')
 local memory    = require('memory')
 local helpers   = require('helpers')
-local constants = require('constants')
 local messages  = require('messages')
 
 attendance.data = {} -- entries: { name, jobsMain, jobsSub, zone, zid, time }
@@ -12,10 +11,6 @@ attendance.zoneRoster = {} -- for SA mode
 
 -- Helper: Check if zid is in event credit
 local function zid_in_credit(eventName, zid)
-    -- DEBUG
-    local set = resources.attCreditZoneIds[eventName]
-    -- print(string.format('[att-debug] Check: Ev="%s" ZID=%s InSet=%s', eventName, tostring(zid), tostring(set and set[zid])))
-    
     if not eventName then return false end
     if eventName == 'Global Search' then return true end
 
@@ -65,7 +60,7 @@ function attendance.add_entry(name, mj_id, sj_id, zid, force_time)
     })
 end
 
-function attendance.gather_zone(eventName, is_sa)
+function attendance.gather_zone(eventName, is_sa, quiet_if_zero)
     local entries = memory.scan_zone_list()
     local seen = {}
     for _, row in ipairs(attendance.data) do
@@ -93,12 +88,63 @@ function attendance.gather_zone(eventName, is_sa)
         end
     end
     attendance.sort()
-    print(string.format('[att] gather: added %d', added))
+    if added > 0 or not quiet_if_zero then
+        print(string.format('[att] gather: added %d', added))
+    end
     return added
 end
 
+function attendance.refresh_zone_snapshot(eventName, is_sa, prevSig, quiet_if_zero)
+    local entries = memory.scan_zone_list()
+
+    local sigParts = {}
+    for name, info in pairs(entries) do
+        table.insert(sigParts, string.format('%s:%d:%d:%d', name, info.zid or 0, info.mj or 0, info.sj or 0))
+    end
+    table.sort(sigParts)
+    local curSig = table.concat(sigParts, '|')
+
+    if prevSig ~= nil and curSig == prevSig then
+        if not quiet_if_zero then
+            print(string.format('[att] gather: added %d', #attendance.data))
+        end
+        return #attendance.data, curSig, false
+    end
+
+    local prevTimes = {}
+    for _, row in ipairs(attendance.data) do
+        prevTimes[helpers.strip_prefix(row.name):lower()] = row.time
+    end
+
+    attendance.data = {}
+    local seen = {}
+    local added = 0
+    for name, info in pairs(entries) do
+        local key = name:lower()
+        local is_seen = seen[key]
+        local is_credit = zid_in_credit(eventName, info.zid)
+
+        if attendance.debug then
+            print(string.format('[att-dbg] Candidate: "%s" (ZID:%d) | Seen:%s | Credit:%s', name, info.zid, tostring(is_seen), tostring(is_credit)))
+        end
+
+        if not is_seen and is_credit then
+            local entry_name = is_sa and ('X ' .. name) or name
+            attendance.add_entry(entry_name, info.mj, info.sj, info.zid, prevTimes[key])
+            seen[key] = true
+            added = added + 1
+        end
+    end
+
+    attendance.sort()
+    if added > 0 or not quiet_if_zero then
+        print(string.format('[att] gather: added %d', added))
+    end
+    return added, curSig, true
+end
+
 -- For SA mode
-function attendance.build_credit_roster(eventName)
+function attendance.build_credit_roster(eventName, quiet)
     attendance.zoneRoster = {}
     local entries = memory.scan_zone_list()
     local added = 0
@@ -115,7 +161,55 @@ function attendance.build_credit_roster(eventName)
             added = added + 1
         end
     end
-    print(string.format('[att] credit roster: %d eligible', added))
+    if not quiet then
+        print(string.format('[att] credit roster: %d eligible', added))
+    end
+    return added
+end
+
+function attendance.merge_sa_zone(eventName, quiet_if_zero)
+    local entries = memory.scan_zone_list()
+    local byLower = {}
+    for _, row in ipairs(attendance.data) do
+        byLower[helpers.strip_prefix(row.name):lower()] = row
+    end
+
+    local added = 0
+    for name, info in pairs(entries) do
+        if zid_in_credit(eventName, info.zid) then
+            local zname = resources.attZoneList[info.zid] or 'UnknownZone'
+            local jobsMain = resources.attJobList[info.mj] or 'NONE'
+            local jobsSub  = resources.attJobList[info.sj] or 'NONE'
+            attendance.zoneRoster[name] = {
+                jobsMain = jobsMain,
+                jobsSub  = jobsSub,
+                zone     = zname,
+                zid      = info.zid,
+                mj       = info.mj,
+                sj       = info.sj
+            }
+            local key = name:lower()
+            local existing = byLower[key]
+            if not existing then
+                attendance.add_entry('X ' .. name, info.mj, info.sj, info.zid)
+                byLower[key] = attendance.data[#attendance.data]
+                added = added + 1
+            elseif helpers.is_unlisted(existing.name) then
+                existing.name = name
+                existing.jobsMain = jobsMain
+                existing.jobsSub = jobsSub
+                existing.zone = zname
+                existing.zid = info.zid
+                added = added + 1
+            end
+        end
+    end
+    if added > 0 then
+        attendance.sort()
+    end
+    if added > 0 or not quiet_if_zero then
+        print(string.format('[att] SA roster update: added %d', added))
+    end
     return added
 end
 

@@ -13,8 +13,8 @@ return {
 ["popoutRounding"] = 4,
 ["popoutWidth"] = 220,
 ["popoutBtnHeight"] = 42,
-["uiScale"] = 1.35,
+["uiScale"] = 1.15,
 ["popoutTheme"] = "Midnight",
-["popoutLockPosition"] = false,
+["popoutLockPosition"] = true,
 ["popoutHideBg"] = true
 }

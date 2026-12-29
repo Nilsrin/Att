@@ -27,6 +27,9 @@ Sacred Scorpions,Sauromugue_Champaign,sauromugue
 Mammet-9999,Misareaux_Coast,misareaux
 Ultimega,Lufaise_Meadows,lufaisemds
 Tonberry Sovereign,Yhoator_Jungle,yhoator
+Primordial Behemoth
+Io
+Minogame
 
 -- Events,
 Sky/Kirin,The_Celestial_Nexus
@@ -56,4 +59,3 @@ Sea,Grand_Palace_of_HuXzoi,huxzoi
 Sea,Empyreal_Paradox
 Limbus,Temenos Apollyon,temenos
 Limbus,Apollyon,apollyon
-Test,Northern_San_dOria,nsandoria
