@@ -33,6 +33,7 @@ end
 
 local helpers = require('helpers')
 local resources = require('resources')
+local constants = require('constants')
 
 local ImGuiTabItemFlags_SetSelected = ImGuiTabItemFlags_SetSelected or 1
 local ImGuiWindowFlags_NoCollapse   = ImGuiWindowFlags_NoCollapse or 32
@@ -1103,7 +1104,11 @@ function ui.draw_launcher(is_open, state, callbacks)
                         imgui.PopID()
                     end
                 else
-                    imgui.TextDisabled('No event presets configured for this zone.')
+                    if state.displayMode == 'hnm' then
+                        imgui.TextDisabled('No active HNM/NM presets for this zone (HNM mode).')
+                    else
+                        imgui.TextDisabled('No event presets configured for this zone.')
+                    end
                 end
 
                 imgui.EndChild()
@@ -1113,7 +1118,7 @@ function ui.draw_launcher(is_open, state, callbacks)
                 imgui.Spacing()
                 imgui.TextColored(colors.subHeader, 'Filter Events:')
                 imgui.SameLine(0, math.floor(8 * scale))
-                imgui.PushItemWidth(math.floor(220 * scale))
+                imgui.PushItemWidth(math.floor(200 * scale))
                 imgui.InputText('##event_search_filter', eventSearchFilter, 32)
                 imgui.PopItemWidth()
                 if eventSearchFilter[1] and eventSearchFilter[1] ~= '' then
@@ -1121,6 +1126,17 @@ function ui.draw_launcher(is_open, state, callbacks)
                     if ButtonStyled('Clear##clear_ev_search', 'muted', { 0, math.floor(22 * scale) }) then
                         eventSearchFilter[1] = ''
                     end
+                end
+                imgui.SameLine(0, math.floor(14 * scale))
+                imgui.TextColored(colors.subHeader, 'Mode:')
+                imgui.SameLine(0, math.floor(6 * scale))
+                local isHnmDisplay = (state.displayMode == 'hnm')
+                if ButtonStyled('Full##ev_mode_full', (not isHnmDisplay) and 'accent' or 'muted', { 0, math.floor(22 * scale) }) then
+                    if callbacks.on_display_mode_change then callbacks.on_display_mode_change('full') end
+                end
+                imgui.SameLine(0, math.floor(4 * scale))
+                if ButtonStyled('HNM##ev_mode_hnm', isHnmDisplay and 'accent' or 'muted', { 0, math.floor(22 * scale) }) then
+                    if callbacks.on_display_mode_change then callbacks.on_display_mode_change('hnm') end
                 end
 
                 local filterText = helpers.trim(eventSearchFilter[1] or ''):lower()
@@ -1136,8 +1152,10 @@ function ui.draw_launcher(is_open, state, callbacks)
                     if #events > 0 then
                         local matchingEvents = {}
                         for _, ev in ipairs(events) do
-                            if filterText == '' or ev:lower():find(filterText, 1, true) or cat:lower():find(filterText, 1, true) then
-                                table.insert(matchingEvents, ev)
+                            if constants.is_event_visible(ev, state.displayMode) then
+                                if filterText == '' or ev:lower():find(filterText, 1, true) or cat:lower():find(filterText, 1, true) then
+                                    table.insert(matchingEvents, ev)
+                                end
                             end
                         end
 
@@ -1275,10 +1293,39 @@ function ui.draw_launcher(is_open, state, callbacks)
                 imgui.Separator()
                 imgui.Spacing()
 
+                -- Display Mode Settings
+                imgui.TextColored(colors.gold, 'Display Mode (/attmode)')
+                imgui.TextDisabled('Choose whether to show all configured events or only active HNMs & NMs.')
+                imgui.Spacing()
+
+                local prefIsHnm = (state.displayMode == 'hnm')
+                if ButtonStyled('Full Mode (All Events)##pref_mode_full', (not prefIsHnm) and 'accent' or 'muted', { 0, math.floor(24 * scale) }) then
+                    if callbacks.on_display_mode_change then callbacks.on_display_mode_change('full') end
+                end
+                imgui.SameLine(0, math.floor(8 * scale))
+                if ButtonStyled('HNM Mode (Active HNMs & NMs)##pref_mode_hnm', prefIsHnm and 'accent' or 'muted', { 0, math.floor(24 * scale) }) then
+                    if callbacks.on_display_mode_change then callbacks.on_display_mode_change('hnm') end
+                end
+
+                imgui.Spacing()
+                imgui.Separator()
+                imgui.Spacing()
+
                 -- Quick Attendance Popout Settings
                 imgui.TextColored(colors.gold, 'Quick Attendance Popout Settings (Zone Monsters)')
                 imgui.TextDisabled('Configure appearance, title bar, transparency, and button themes for the floating zone monster popout.')
                 imgui.Spacing()
+
+                local uiEnabledPtr = { state.uiEnabled ~= false }
+                if imgui.Checkbox('Enable Zone Popout UI (/attui)##enable_popout_ui', uiEnabledPtr) then
+                    if callbacks.on_ui_enabled_change then
+                        callbacks.on_ui_enabled_change(uiEnabledPtr[1])
+                    end
+                end
+                if not state.uiEnabled then
+                    imgui.SameLine(0, math.floor(10 * scale))
+                    imgui.TextColored(colors.amber, '(Off - /attui on to re-enable)')
+                end
 
                 local autoPopoutPtr = { state.autoPopout }
                 if imgui.Checkbox('Enable Quick Attendance Popout (Auto-Open on Zone)##enable_popout', autoPopoutPtr) then
@@ -1360,8 +1407,15 @@ function ui.draw_launcher(is_open, state, callbacks)
                 end
 
                 imgui.Spacing()
-                if ButtonStyled((state.isPopoutOpen and 'Hide Popout Preview' or 'Show Popout Preview') .. '##toggle_popout_preview', 'primary', { 0, math.floor(24 * scale) }) then
-                    state.isPopoutOpen = not state.isPopoutOpen
+                if ButtonStyled(((state.isPopoutOpen and state.uiEnabled) and 'Hide Popout Preview' or 'Show Popout Preview') .. '##toggle_popout_preview', 'primary', { 0, math.floor(24 * scale) }) then
+                    if not state.uiEnabled then
+                        if callbacks.on_ui_enabled_change then
+                            callbacks.on_ui_enabled_change(true)
+                        end
+                        state.isPopoutOpen = true
+                    else
+                        state.isPopoutOpen = not state.isPopoutOpen
+                    end
                     if state.isPopoutOpen and callbacks.on_update_zone then
                         callbacks.on_update_zone()
                     end
