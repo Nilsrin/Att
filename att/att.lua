@@ -60,6 +60,8 @@ local function load_config()
         if success and type(res) == 'table' then
             local loaded = {
                 autoPopout = true,
+                uiEnabled = true,
+                displayMode = 'full',
                 selfAttestEvents = {},
                 defaultLS2 = false,
                 uiScale = 1.0,
@@ -72,6 +74,8 @@ local function load_config()
                 popoutWidth = 220
             }
             if type(res.autoPopout) == 'boolean' then loaded.autoPopout = res.autoPopout end
+            if type(res.uiEnabled) == 'boolean' then loaded.uiEnabled = res.uiEnabled end
+            if res.displayMode == 'full' or res.displayMode == 'hnm' then loaded.displayMode = res.displayMode end
             if type(res.defaultLS2) == 'boolean' then loaded.defaultLS2 = res.defaultLS2 end
             if type(res.uiScale) == 'number' then loaded.uiScale = res.uiScale end
             if type(res.popoutHideTitle) == 'boolean' then loaded.popoutHideTitle = res.popoutHideTitle end
@@ -91,6 +95,8 @@ local function load_config()
     end
     return {
         autoPopout = true,
+        uiEnabled = true,
+        displayMode = 'full',
         selfAttestEvents = {},
         defaultLS2 = false,
         uiScale = 1.0,
@@ -127,6 +133,8 @@ local state = {
     isAttendLauncherOpen   = false,
     isPopoutOpen           = false,
     autoPopout             = config.autoPopout,
+    uiEnabled              = (config.uiEnabled ~= false),
+    displayMode            = config.displayMode or 'full',
     selfAttestEvents       = config.selfAttestEvents,
     defaultLS2             = config.defaultLS2,
     uiScale                = config.uiScale or 1.0,
@@ -183,12 +191,19 @@ local function ls_prefix()
     return (state.g_LSMode == 'ls2') and '/l2 ' or '/l '
 end
 
-local function update_suggestions()
-    local zid = memory.get_current_zone_id()
-    local evs, zname = attendance.resolve_events_for_zone(zid)
+local function resolve_zone_events(zid)
+    local rawEvs, zname = attendance.resolve_events_for_zone(zid)
+    local evs = {}
+    if rawEvs then
+        for _, ev in ipairs(rawEvs) do
+            if constants.is_event_visible(ev, state.displayMode) then
+                table.insert(evs, ev)
+            end
+        end
+    end
     
     -- Sort logic (needs category order from resources)
-    if evs and #evs > 1 then
+    if #evs > 1 then
         local order = {}
         local idx = 1
         for _, cat in ipairs(resources.attendCategoriesOrder) do
@@ -204,8 +219,47 @@ local function update_suggestions()
             return a < b
         end)
     end
-    state.suggestions = { evs = evs or {}, zone = zname }
+    return evs, zname
+end
+
+local function sync_popout_visibility()
+    if not state.uiEnabled or not state.autoPopout then
+        state.isPopoutOpen = false
+    elseif state.suggestions and state.suggestions.evs and #state.suggestions.evs > 0 then
+        state.isPopoutOpen = true
+    else
+        state.isPopoutOpen = false
+    end
+end
+
+local function update_suggestions()
+    local zid = memory.get_current_zone_id()
+    local evs, zname = resolve_zone_events(zid)
+    state.suggestions = { evs = evs, zone = zname }
     state.lastDetectedZid = zid
+end
+
+local function set_display_mode(mode)
+    if mode ~= 'full' and mode ~= 'hnm' then return false end
+    config.displayMode = mode
+    save_config(config)
+    state.displayMode = mode
+    update_suggestions()
+    sync_popout_visibility()
+    return true
+end
+
+local function set_ui_enabled(enabled)
+    enabled = (enabled == true)
+    config.uiEnabled = enabled
+    save_config(config)
+    state.uiEnabled = enabled
+    if enabled then
+        update_suggestions()
+        sync_popout_visibility()
+    else
+        state.isPopoutOpen = false
+    end
 end
 
 local function get_sa_flags()
@@ -470,6 +524,8 @@ ashita.events.register('command', 'att_command_cb', function(e)
     if #args == 1 then
         print(chat.header('att') .. 'Available Commands:')
         print(' - /attend : Toggles the Main Menu (Events, Preferences, Tools).')
+        print(' - /attui [on|off] : Toggles the floating zone popout UI (commands still work).')
+        print(' - /attmode [full|hnm] : Switches between Full and HNM-only display modes.')
         print(' - /att here : Scans attendance for the current zone\'s event.')
         print(' - /att all : Scans all online linkshell members.')
         print(' - /att refresh : Refreshes attendance search for current event.')
@@ -546,12 +602,17 @@ ashita.events.register('command', 'att_command_cb', function(e)
     -- /att here
     if #args == 2 and args[2]:lower() == 'here' then
         local zid = memory.get_current_zone_id()
-        local evs, _ = attendance.resolve_events_for_zone(zid)
+        local evs, _ = resolve_zone_events(zid)
         if evs and evs[1] then
+            local lsFlag = state.defaultLS2 and 'ls2' or 'ls'
             state.isAttendanceWindowOpen = true
-            AshitaCore:GetChatManager():QueueCommand(1, string.format('/att ls "%s"', evs[1]))
+            AshitaCore:GetChatManager():QueueCommand(1, string.format('/att %s "%s"', lsFlag, evs[1]))
         else
-            print('[att] No event found for current zone.')
+            if state.displayMode == 'hnm' then
+                print('[att] No active HNM/NM event found for current zone (HNM mode). Use /attmode full for all events.')
+            else
+                print('[att] No event found for current zone.')
+            end
         end
         return
     end
@@ -739,6 +800,68 @@ ashita.events.register('command', 'att_attend_cmd', function(e)
     end
 end)
 
+-- /attui [on|off] (Toggle floating zone popout UI; slash commands remain active)
+ashita.events.register('command', 'att_ui_cmd', function(e)
+    local args = e.command:args()
+    if #args == 0 or args[1]:lower() ~= '/attui' then return end
+    e.blocked = true
+
+    local target
+    if #args == 1 then
+        target = not state.uiEnabled
+    else
+        local arg = args[2]:lower()
+        if arg == 'on' or arg == 'enable' or arg == 'show' then
+            target = true
+        elseif arg == 'off' or arg == 'disable' or arg == 'hide' then
+            target = false
+        else
+            print(chat.header('att') .. 'Usage: /attui [on|off]')
+            return
+        end
+    end
+
+    set_ui_enabled(target)
+    if state.uiEnabled then
+        if state.autoPopout then
+            print(chat.header('att') .. 'Zone Popout UI: ON.')
+        else
+            print(chat.header('att') .. 'Zone Popout UI: ON (note: Auto-Open on Zone is disabled in Preferences).')
+        end
+    else
+        print(chat.header('att') .. 'Zone Popout UI: OFF (/attend and /att commands still work).')
+    end
+end)
+
+-- /attmode [full|hnm] (Toggle Full vs HNM-only display mode)
+ashita.events.register('command', 'att_mode_cmd', function(e)
+    local args = e.command:args()
+    if #args == 0 or args[1]:lower() ~= '/attmode' then return end
+    e.blocked = true
+
+    local target
+    if #args == 1 then
+        target = (state.displayMode == 'hnm') and 'full' or 'hnm'
+    else
+        local arg = args[2]:lower()
+        if arg == 'full' or arg == 'all' then
+            target = 'full'
+        elseif arg == 'hnm' or arg == 'hnms' then
+            target = 'hnm'
+        else
+            print(chat.header('att') .. 'Usage: /attmode [full|hnm]')
+            return
+        end
+    end
+
+    set_display_mode(target)
+    if state.displayMode == 'hnm' then
+        print(chat.header('att') .. 'Display Mode: HNM (active HNMs & NMs only).')
+    else
+        print(chat.header('att') .. 'Display Mode: Full (all events).')
+    end
+end)
+
 --------------------------------------------------------------------------------
 -- PACKET (SA)
 --------------------------------------------------------------------------------
@@ -902,15 +1025,7 @@ ashita.events.register('d3d_present', 'att_present_cb', function()
     local zidNow = memory.get_current_zone_id()
     if zidNow ~= state.lastDetectedZid then
         update_suggestions()
-        
-        -- Auto-open or close popout based on events in the new zone
-        if state.autoPopout then
-            if state.suggestions and state.suggestions.evs and #state.suggestions.evs > 0 then
-                state.isPopoutOpen = true
-            else
-                state.isPopoutOpen = false
-            end
-        end
+        sync_popout_visibility()
     end
     
     if state.attForceRefreshAt and os.clock() >= state.attForceRefreshAt then
@@ -1116,14 +1231,14 @@ ashita.events.register('d3d_present', 'att_present_cb', function()
              config.autoPopout = val
              save_config(config)
              state.autoPopout = val
-             if not val then
-                  state.isPopoutOpen = false
-             else
-                  update_suggestions()
-                  if state.suggestions and state.suggestions.evs and #state.suggestions.evs > 0 then
-                       state.isPopoutOpen = true
-                  end
-             end
+             update_suggestions()
+             sync_popout_visibility()
+        end,
+        on_ui_enabled_change = function(val)
+             set_ui_enabled(val)
+        end,
+        on_display_mode_change = function(val)
+             set_display_mode(val)
         end,
         on_self_attest_change = function()
              save_config(config)
@@ -1161,7 +1276,7 @@ ashita.events.register('d3d_present', 'att_present_cb', function()
         state.isAttendLauncherOpen = ui.draw_launcher(state.isAttendLauncherOpen, state, callbacks)
     end
     
-    if state.isPopoutOpen then
+    if state.isPopoutOpen and state.uiEnabled then
         state.isPopoutOpen = ui.draw_popout(state.isPopoutOpen, state, callbacks)
     end
 end)
